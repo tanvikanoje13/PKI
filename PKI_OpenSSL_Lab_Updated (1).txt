@@ -1,0 +1,141 @@
+PKI LAB - OpenSSL (30 marks)
+Notebook-based commands, with corrections and missing steps marked.
+Run section by section in Bash on Ubuntu. Configuration contents are not shell commands.
+
+1. Install packages
+openssl version
+sudo apt update
+sudo apt install -y openssl apache2 bind9 dnsutils openssh-server openssh-client tree curl
+mkdir -p ~/pki/rootca/{certs,csr,private}
+mkdir -p ~/pki/subca/{certs,csr,private}
+mkdir -p ~/pki/web/{certs,csr,private}
+tree ~/pki/
+chmod 700 ~/pki/rootca/private
+chmod 700 ~/pki/subca/private
+chmod 700 ~/pki/web/private
+umask 077
+
+2. Root CA
+cd ~/pki/rootca
+openssl genrsa -traditional -out private/Rootca.key 2048
+ls private/
+openssl req -new -key private/Rootca.key -out csr/Rootca.csr -subj "/C=IN/ST=MH/L=PUNE/O=CDAC/OU=ACTS/CN=Rootca/emailAddress=tp@cdac.in"
+chmod 600 private/Rootca.key
+nano rootca_ext.cnf
+
+Contents (notebook extensions retained):
+basicConstraints = critical, CA:TRUE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = none
+keyUsage = keyCertSign, cRLSign
+nsCertType = sslCA, emailCA, objCA
+nsComment = "xca certificate"
+
+openssl x509 -req -in csr/Rootca.csr -signkey private/Rootca.key -out certs/Rootca.crt -days 3653 -sha256 -extfile rootca_ext.cnf
+openssl x509 -in certs/Rootca.crt -noout -subject -issuer -dates
+
+3. Subordinate CA
+cd ~/pki/subca
+openssl genrsa -traditional -out private/subca.key 2048
+ls private/
+openssl req -new -key private/subca.key -out csr/subca.csr -subj "/C=IN/ST=MH/L=PUNE/O=CDAC/OU=ACTS/CN=subca/emailAddress=tp@cdac.in"
+chmod 600 private/subca.key
+nano subca_ext.cnf
+
+Contents:
+basicConstraints = critical, CA:TRUE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+keyUsage = keyCertSign, cRLSign
+nsCertType = sslCA, emailCA, objCA
+nsComment = "xca certificate"
+
+openssl x509 -req -in csr/subca.csr -CA ../rootca/certs/Rootca.crt -CAkey ../rootca/private/Rootca.key -CAcreateserial -out certs/subca.crt -days 1826 -sha256 -extfile subca_ext.cnf
+openssl verify -CAfile ../rootca/certs/Rootca.crt certs/subca.crt
+Expected: certs/subca.crt: OK
+
+4. Web server certificate
+cd ~/pki/web
+openssl genrsa -traditional -out private/pkiaug26.com.key 2048
+ls private/
+openssl req -new -key private/pkiaug26.com.key -out csr/pkiaug26.com.csr -subj "/C=IN/ST=MH/L=PUNE/O=CDAC/OU=ACTS/CN=pkiaug26.com/emailAddress=tp@cdac.in"
+chmod 600 private/pkiaug26.com.key
+nano server_ext.cnf
+
+Contents (recommended HTTPS-only configuration):
+basicConstraints = critical, CA:FALSE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_names
+nsCertType = server
+nsComment = "xca certificate"
+
+[alt_names]
+DNS.1 = pkiaug26.com
+DNS.2 = www.pkiaug26.com
+
+Original notebook usage lines (use instead only if explicitly required by the exam):
+keyUsage = critical, digitalSignature, nonRepudiation, keyEncipherment, keyAgreement
+extendedKeyUsage = serverAuth, clientAuth, codeSigning, emailProtection, timeStamping, 1.3.6.1.5.5.7.3.21, 1.2.840.113583.1.1.5
+
+openssl x509 -req -in csr/pkiaug26.com.csr -CA ../subca/certs/subca.crt -CAkey ../subca/private/subca.key -CAcreateserial -out certs/pkiaug26.com.crt -days 365 -sha256 -extfile server_ext.cnf
+
+5. Certificate chain
+cat certs/pkiaug26.com.crt ../subca/certs/subca.crt > certs/chain.crt
+cat certs/pkiaug26.com.crt ../subca/certs/subca.crt ../rootca/certs/Rootca.crt > certs/fullchain.crt
+grep -c BEGIN certs/chain.crt certs/fullchain.crt
+Expected: 2 and 3 respectively.
+openssl verify -purpose sslserver -verify_hostname pkiaug26.com -CAfile ../rootca/certs/Rootca.crt -untrusted ../subca/certs/subca.crt certs/pkiaug26.com.crt
+Expected: certs/pkiaug26.com.crt: OK
+
+6. Apache HTTPS (corrected paths and added activation commands)
+cd ~/pki/web
+sudo install -m 644 certs/chain.crt /etc/ssl/certs/pkiaug26-chain.crt
+sudo install -m 600 private/pkiaug26.com.key /etc/ssl/private/pkiaug26.com.key
+sudo nano /etc/apache2/sites-available/pkiaug26-ssl.conf
+
+Contents:
+<VirtualHost *:443>
+    ServerName pkiaug26.com
+    ServerAlias www.pkiaug26.com
+    DocumentRoot /var/www/html
+    SSLEngine on
+    SSLCertificateFile /etc/ssl/certs/pkiaug26-chain.crt
+    SSLCertificateKeyFile /etc/ssl/private/pkiaug26.com.key
+</VirtualHost>
+
+sudo a2enmod ssl
+sudo a2ensite pkiaug26-ssl.conf
+sudo apache2ctl configtest
+sudo systemctl restart apache2
+sudo systemctl status apache2 --no-pager
+sudo ss -ltnp | grep ':443'
+# If UFW is active: sudo ufw allow 443/tcp
+
+7. Test locally (added)
+openssl s_client -connect 127.0.0.1:443 -servername pkiaug26.com -CAfile ~/pki/rootca/certs/Rootca.crt -verify_hostname pkiaug26.com -verify_return_error </dev/null
+Expected: Verify return code: 0 (ok)
+curl --cacert ~/pki/rootca/certs/Rootca.crt --resolve pkiaug26.com:443:127.0.0.1 https://pkiaug26.com/
+
+8. Windows client (notebook WinSCP step plus missing setup)
+hostname -I
+Windows hosts file: C:\Windows\System32\drivers\etc\hosts
+Use WinSCP with SFTP, Ubuntu VM IP, username and password (SSH service must be running).
+sudo systemctl enable --now ssh
+Transfer public Rootca.crt, subca.crt and fullchain.crt if required. Never transfer private keys to the client.
+Add the VM IP and both names to Windows hosts file as administrator, or configure lab DNS:
+<VM-IP> pkiaug26.com www.pkiaug26.com
+Import Rootca.crt into Trusted Root Certification Authorities on the lab client only.
+Open https://pkiaug26.com in browser. Remove lab trust and hosts entries after practice.
+
+Corrections and notes:
+- Use chmod 700 on private directories, never 777; private keys should be 600.
+- Use ~/pki/rootca and ls private/ rather than relative/absolute paths that may point elsewhere.
+- Apache notebook /home/pki/web paths omit the username if the tree was created under ~/pki. Standard /etc/ssl paths used above.
+- Apache normally serves leaf + intermediate, not root. Notebook fullchain.crt includes root and is retained for exam demonstration.
+- nsCertType and nsComment are legacy extensions; not needed for modern HTTPS.
+- Broad EKUs in notebook are not necessary for HTTPS; timeStamping and codeSigning should be separate purposes in real deployments.
+- Lab keys are unencrypted for simplicity. Production CA keys need strong protection; keep root CA offline.
+- This is a simplified certificate signing lab, not a full CA lifecycle/revocation implementation.
